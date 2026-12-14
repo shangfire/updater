@@ -1,5 +1,5 @@
 fn main() {
-    // 只在 Windows 上执行 winres
+    // Embed Windows resources (version info) only on Windows
     if cfg!(target_os = "windows") {
         let mut res = winres::WindowsResource::new();
 
@@ -8,8 +8,8 @@ fn main() {
         res.set("FileVersion", ver);
         res.set("ProductVersion", ver);
 
-        res.set("FileDescription", "Updater Tool");
-        res.set("ProductName", "Updater");
+        res.set("FileDescription", "upscript - script-driven application updater");
+        res.set("ProductName", "upscript");
 
         // res.set_icon("icon.ico");
 

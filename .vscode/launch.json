@@ -6,13 +6,13 @@
     "configurations": [
     
         {
-            "name": "Debug executable 'updater'",
+            "name": "Debug executable 'upscript'",
             "type": "lldb",
             "request": "launch",
             "cargo": {
                 "args": [
                     "run",
-                    "--bin=updater"
+                    "--bin=upscript"
                 ]
             },
             "args": [
@@ -27,13 +27,13 @@
             ]
         },
         {
-            "name": "Debug unit tests in executable 'updater'",
+            "name": "Debug unit tests in executable 'upscript'",
             "type": "lldb",
             "request": "launch",
             "cargo": {
                 "args": [
                     "test",
-                    "--bin=updater"
+                    "--bin=upscript"
                 ]
             }
         }

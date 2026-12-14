@@ -7,13 +7,12 @@ use std::fs::File;
 use std::io::{Write, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tempfile::tempdir;
 use sysinfo::{System, ProcessesToUpdate};
 use uuid::Uuid;
 use std::time::{Duration, Instant};
 use sevenz_rust::decompress_file;
 
-/// 退出码定义
+/// Exit codes
 const EXIT_OK: i32 = 0;
 const EXIT_OK_NO_UPDATE: i32 = 1;
 const EXIT_OK_NEED_UPDATE: i32 = 2;
@@ -24,10 +23,10 @@ const EXIT_PARSE_ERROR: i32 = 5;
 const EXIT_OTHER_ERROR: i32 = 8;
 const EXIT_COPY_SELF_ERROR: i32 = 9;
 
-/// 命令行解析结构
+/// Command line interface
 #[derive(Parser, Debug)]
-#[command(name = "updater")]
-#[command(about = "A simple updater tool (check/update/check-update)")]
+#[command(name = "upscript")]
+#[command(about = "A script-driven, language-agnostic application updater (check/update/check-update)")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -35,66 +34,66 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// 检查是否有更新（根据 url 提供的固定 JSON 文件）
+    /// Check whether an update is available (based on the JSON file at the given URL)
     Check(CheckArgs),
 
-    /// 执行更新（普通更新：下载 zip 覆盖）
+    /// Perform an update (download packages and overwrite the install directory)
     Update(UpdateArgs),
 
-    /// 先 check 再 update（如果需要）
+    /// Check first, then update if needed
     CheckUpdate(CheckUpdateArgs),
 }
 
 #[derive(Args, Debug)]
 struct CheckArgs {
-    /// 当前版本
+    /// Current version
     #[arg(long)]
     current_version: String,
 
-    /// 指向 JSON 的 URL
+    /// URL of the version JSON
     #[arg(long)]
     version_url: String,
 }
 
 #[derive(Args, Debug)]
 struct UpdateArgs {
-    /// 目标程序安装目录（覆盖到此目录）
+    /// Install directory of the target application (files are overwritten here)
     #[arg(long)]
     install_path: String,
 
-    /// 主程序可执行文件路径（用于更新后启动）
+    /// Main executable path relative to the install directory (launched after update)
     #[arg(long)]
     main_pe_path: String,
 
-    /// 一个或多个 package url（zip）
+    /// One or more package URLs (split volumes are merged in order)
     #[arg(long)]
     package_urls: Vec<String>,
 
-    /// 内部使用，标记为 self worker
+    /// Internal use: marks this process as the self worker
     #[arg(long, hide = true)]
     self_mode: bool,
 }
 
 #[derive(Args, Debug)]
 struct CheckUpdateArgs {
-    /// 当前版本
+    /// Current version
     #[arg(long)]
     current_version: String,
 
-    /// 指向 JSON 的 URL
+    /// URL of the version JSON
     #[arg(long)]
     version_url: String,
 
-    /// 目标程序安装目录（覆盖到此目录）
+    /// Install directory of the target application (files are overwritten here)
     #[arg(long)]
     install_path: String,
 
-    /// 内部使用，标记为 self worker
+    /// Internal use: marks this process as the self worker
     #[arg(long, hide = true)]
     self_mode: bool,
 }
 
-/// 服务端 JSON 结构（简化）
+/// Server-side version JSON (simplified)
 #[derive(Deserialize, Debug)]
 struct UpdateInfo {
     version: String,
@@ -107,7 +106,7 @@ fn main() {
 
     match cli.command {
         Commands::Check(args) => {
-            // 检查是否需要更新
+            // Check whether an update is needed
             match do_check(&args.current_version, &args.version_url) {
                 Ok(need_update) => {
                     if need_update.0 {
@@ -125,18 +124,18 @@ fn main() {
             }
         }
         Commands::Update(args) => {
-            // 执行更新过程
+            // Run the update
             if !args.self_mode {
-                // 如果不是 self worker，那么进行自更新：把自己复制到 temp，然后由 temp 执行真正的更新
+                // Not the self worker yet: copy ourselves to temp and let the copy do the real update
                 if let Err(e) = spawn_self_worker_with_same_args() {
                     eprintln!("failed to spawn self worker: {}", e);
                     std::process::exit(EXIT_COPY_SELF_ERROR);
                 }
-                // 原始进程退出，让复制进程做实际工作
-                println!("拷贝自身到临时目录并启动，原始进程退出");
+                // Original process exits and leaves the work to the copied process
+                println!("Copied self to temp dir and launched, original process exiting");
                 std::process::exit(EXIT_OK);
             } else {
-                // 已经是复制的进程了，执行更新流程
+                // Already running as the copied process: perform the update
                 match do_update(&args.install_path, &args.main_pe_path, &args.package_urls) {
                     Ok(_) => std::process::exit(EXIT_OK),
                     Err(code) => std::process::exit(code),
@@ -144,7 +143,7 @@ fn main() {
             }
         }
         Commands::CheckUpdate(args) => {
-            // 先检查再更新
+            // Check first, then update
             match do_check(&args.current_version, &args.version_url) {
                 Ok(need_update) => {
                     if need_update.0 {
@@ -153,7 +152,7 @@ fn main() {
                                 eprintln!("failed to spawn self worker: {}", e);
                                 std::process::exit(EXIT_COPY_SELF_ERROR);
                             }
-                            println!("拷贝自身到临时目录并启动，原始进程退出");
+                            println!("Copied self to temp dir and launched, original process exiting");
                             std::process::exit(EXIT_OK);
                         } else {
                             match do_update(&args.install_path, &need_update.1.main_pe_path, &need_update.1.package_urls) {
@@ -175,12 +174,12 @@ fn main() {
     };
 }
 
-/// 检查更新：下载 JSON 并比较版本
+/// Check for updates: download the version JSON and compare versions
 fn do_check(current: &str, url: &str) -> Result<(bool, UpdateInfo), i32> {
-    // 1. 获取远程版本信息
-    let info = fetch_update_info(url)?; // fetch 出错直接返回
+    // 1. Fetch remote version info
+    let info = fetch_update_info(url)?; // return early on fetch error
 
-    // 2. 比较版本
+    // 2. Compare versions
     let need = match compare_versions(current, &info.version) {
         Ok(need) => need,
         Err(e) => {
@@ -189,11 +188,11 @@ fn do_check(current: &str, url: &str) -> Result<(bool, UpdateInfo), i32> {
         }
     };
 
-    // 返回 (是否需要更新, 完整 UpdateInfo)
+    // Return (whether an update is needed, full UpdateInfo)
     Ok((need, info))
 }
 
-/// 从 url 下载并解析 JSON，返回 UpdateInfo
+/// Download and parse the JSON at the given URL into UpdateInfo
 fn fetch_update_info(url: &str) -> Result<UpdateInfo, i32> {
     let client = Client::builder()
         .danger_accept_invalid_certs(false)
@@ -226,12 +225,12 @@ fn fetch_update_info(url: &str) -> Result<UpdateInfo, i32> {
     Ok(info)
 }
 
-/// 比较版本号，返回 true 表示需要升级
+/// Compare versions; returns true if an update is needed
 fn compare_versions(current: &str, latest: &str) -> Result<bool, String> {
     let cur = parse_version_vec(current)?;
     let lat = parse_version_vec(latest)?;
 
-    // 比较长度，补齐短的
+    // Pad the shorter version with zeros so both have the same length
     let max_len = cur.len().max(lat.len());
     let mut cur_padded = cur.clone();
     let mut lat_padded = lat.clone();
@@ -239,16 +238,16 @@ fn compare_versions(current: &str, latest: &str) -> Result<bool, String> {
     cur_padded.resize(max_len, 0);
     lat_padded.resize(max_len, 0);
 
-    // 按每一段比较
+    // Compare component by component
     for (a, b) in lat_padded.iter().zip(cur_padded.iter()) {
         if a > b { return Ok(true); }
         if a < b { return Ok(false); }
     }
 
-    Ok(false) // 完全相等
+    Ok(false) // identical
 }
 
-/// 提取版本号为整数向量
+/// Parse a dotted version string into a vector of integers
 fn parse_version_vec(v: &str) -> Result<Vec<i32>, String> {
     v.split('.')
         .map(|x| x.parse::<i32>()
@@ -256,23 +255,23 @@ fn parse_version_vec(v: &str) -> Result<Vec<i32>, String> {
         .collect()
 }
 
-/// 执行更新逻辑：下载所有 package_url（顺序），合并后解压并覆盖到 install_path
+/// Update flow: download all package URLs in order, merge, extract, and overwrite install_path
 fn do_update(install_path: &str, main_pe_path : &str, package_urls: &[String]) -> Result<(), i32> {
-    println!("开始更新. 安装路径={}, 安装包url={:?}", install_path, package_urls);
+    println!("Starting update. install_path={}, package_urls={:?}", install_path, package_urls);
 
-    // 检查package_urls是否为空
+    // Ensure package_urls is not empty
     if package_urls.is_empty() {
         eprintln!("no package urls provided");
         return Err(EXIT_OTHER_ERROR);
     }
 
-    // 创建安装目录（如果不存在）
+    // Create the install directory if it does not exist
     if let Err(e) = fs::create_dir_all(install_path) {
         eprintln!("failed to create install directory: {}", e);
         return Err(EXIT_OTHER_ERROR);
     }
 
-    // 杀死目标目录下的所有进程
+    // Kill all processes running from the install directory
     match kill_all_process_in_dir(install_path) {
         Ok(()) => {}
         Err(e) => {
@@ -281,75 +280,77 @@ fn do_update(install_path: &str, main_pe_path : &str, package_urls: &[String]) -
         }
     }
 
-    // 在tmp目录创建工作文件夹
-    let work_dir = create_tmp_work_dir();
+    // Create a work directory under temp; it is removed automatically when `work_dir`
+    // is dropped, so every early return (`?`) and panic also cleans it up
+    let work_dir = WorkDir::create()?;
+    let work_path = work_dir.path().to_path_buf();
 
-    // 下载所有分卷
+    // Download all volumes
     let mut download_paths: Vec<PathBuf> = Vec::new();
     for url in package_urls {
         let filename = url.split('/').last().unwrap();
-        let out_path = work_dir.join(filename);
+        let out_path = work_path.join(filename);
         download_paths.push(out_path.clone());
         download_with_progress(url, &out_path)?;
     }
 
-    // 取基础名称
+    // Derive the base name
     let first_name = package_urls[0].split('/').last().unwrap();
     let base_name = first_name
-        .rsplitn(2, '.')   // 从右边开始分成 2 段
-        .nth(1)            // 取倒数第二段，也就是最后一个 '.' 前的内容
-        .unwrap_or(first_name);  // 如果没有 '.' 则取整个文件名
+        .rsplitn(2, '.')   // split into 2 parts from the right
+        .nth(1)            // take the part before the last '.'
+        .unwrap_or(first_name);  // no '.' found: use the whole file name
 
-    // 合并分卷
-    let merged_zip = merge_zip_parts(&work_dir, base_name, download_paths);
+    // Merge volumes
+    let merged_zip = merge_zip_parts(&work_path, base_name, download_paths);
 
-    // 解压文件到目录
-    let unzip_dir = work_dir.join("unzipped");
+    // Extract to a directory
+    let unzip_dir = work_path.join("unzipped");
     unzip_file(&merged_zip, &unzip_dir)?;
 
-    // 覆盖到安装目录
+    // Overwrite the install directory
     overwrite_dir(&unzip_dir, &PathBuf::from(install_path))?;
 
-    println!("更新完成");
+    println!("Update complete");
 
-    // 清理工作目录
-    println!("清理工作目录 {:?}", work_dir);
-    let _ = fs::remove_dir_all(work_dir);
+    // Clean up the work directory now, before launching the main executable
+    drop(work_dir);
 
-    // 启动主程序
+    // Launch the main executable
     let main_pe_full_path = PathBuf::from(install_path).join(main_pe_path).to_str().unwrap().to_string();
     launch_exe(&main_pe_full_path);
     
     Ok(())
 }
 
-/// 从 URL 下载到指定文件路径
+/// Download a URL to the given file path
 fn download_with_progress(url: &str, out_path: &PathBuf) -> Result<(), i32> {
-    println!("开始下载: {}", url);
+    println!("Downloading: {}", url);
 
     let client = Client::builder()
         .timeout(Duration::from_secs(60)) // total timeout
         .build()
-        .map_err(|_| {
-            eprintln!("Network error");
-            EXIT_NETWORK_ERROR
+        .map_err(|e| {
+            eprintln!("failed to build http client: {}", e);
+            EXIT_OTHER_ERROR
         })?;
 
     let mut resp = client
         .get(url)
         .send()
-        .map_err(|_| {
-            eprintln!("Network error");
+        .map_err(|e| {
+            eprintln!("network error while downloading {}: {}", url, e);
             EXIT_NETWORK_ERROR
         })?;
 
     if !resp.status().is_success() {
+        eprintln!("bad status {} when downloading {}", resp.status(), url);
         return Err(EXIT_NETWORK_ERROR);
     }
 
     let total = resp.content_length().unwrap_or(0);
-    let mut file = File::create(out_path).map_err(|_| {
-            eprintln!("failed to build http client");
+    let mut file = File::create(out_path).map_err(|e| {
+            eprintln!("failed to create file {:?}: {}", out_path, e);
             EXIT_OTHER_ERROR
         })?;
 
@@ -361,20 +362,24 @@ fn download_with_progress(url: &str, out_path: &PathBuf) -> Result<(), i32> {
     let mut last_progress_time = Instant::now();
     let mut last_downloaded = 0;
 
-    let stall_timeout = Duration::from_secs(200); // 20 seconds no progress => fail
-    let read_timeout = Duration::from_secs(100);  // each read cannot exceed 10s
+    let stall_timeout = Duration::from_secs(200); // no progress for 200s => fail
+    let read_timeout = Duration::from_secs(100);  // a single read must not exceed 100s
 
     loop {
         // enforce per-read timeout
         let before = Instant::now();
         let n = match resp.read(&mut buffer) {
             Ok(n) => n,
-            Err(_) => return Err(EXIT_NETWORK_ERROR),
+            Err(e) => {
+                eprintln!("network error while reading response from {}: {}", url, e);
+                return Err(EXIT_NETWORK_ERROR);
+            }
         };
         let after = Instant::now();
 
         // read timeout detection
         if after.duration_since(before) > read_timeout {
+            eprintln!("read timed out while downloading {}", url);
             return Err(EXIT_NETWORK_ERROR);
         }
 
@@ -382,15 +387,16 @@ fn download_with_progress(url: &str, out_path: &PathBuf) -> Result<(), i32> {
             break; // done
         }
 
-        file.write_all(&buffer[..n]).map_err(|_| {
-            eprintln!("Network error");
-            EXIT_NETWORK_ERROR
+        file.write_all(&buffer[..n]).map_err(|e| {
+            eprintln!("failed to write file {:?}: {}", out_path, e);
+            EXIT_OTHER_ERROR
         })?;
         downloaded += n as u64;
 
         // ---- Stall detection ----
         if downloaded == last_downloaded {
             if last_progress_time.elapsed() > stall_timeout {
+                eprintln!("download stalled: no progress for {:?} ({})", stall_timeout, url);
                 return Err(EXIT_NETWORK_ERROR);
             }
         } else {
@@ -402,19 +408,19 @@ fn download_with_progress(url: &str, out_path: &PathBuf) -> Result<(), i32> {
         if total > 0 {
             let percent = (downloaded * 100 / total) as i32;
             if percent >= next_report {
-                println!("下载进度: {}%", percent);
+                println!("Download progress: {}%", percent);
                 next_report += 10;
             }
         }
     }
 
-    println!("下载完成: {:?}", out_path);
+    println!("Download complete: {:?}", out_path);
     Ok(())
 }
 
-/// 合并 zip 分卷文件
+/// Merge split archive volumes into a single file
 fn merge_zip_parts(work_dir: &PathBuf, base_name: &str, parts: Vec<PathBuf>) -> PathBuf {
-    println!("合并分卷...");
+    println!("Merging parts...");
 
     let merged = work_dir.join(base_name);
     let mut out = File::create(&merged).expect("cannot create merged zip");
@@ -428,208 +434,261 @@ fn merge_zip_parts(work_dir: &PathBuf, base_name: &str, parts: Vec<PathBuf>) -> 
         out.write_all(&buf).unwrap();
     }
 
-    println!("合并完成: {:?}", merged);
+    println!("Merge complete: {:?}", merged);
     merged
 }
 
-/// 将 zip bytes 解压到目标目录
+/// Extract an archive (7z) into the target directory
 fn unzip_file(archive_path: &PathBuf, out_dir: &PathBuf) -> Result<(), i32> {
-   println!("解压文件: {:?}", archive_path);
+   println!("Extracting: {:?}", archive_path);
 
-    // 提前确保输出目录存在
-    if let Err(_) = std::fs::create_dir_all(out_dir) {
-        eprintln!("failed to create out dir");
+    // Make sure the output directory exists
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        eprintln!("failed to create output directory {:?}: {}", out_dir, e);
         return Err(EXIT_OTHER_ERROR);
     }
 
-    // sevenz_rust 解压
+    // Extract with sevenz_rust
     if let Err(e) = decompress_file(archive_path, out_dir) {
         eprintln!("Extract failed: {}", e);
         return Err(EXIT_OTHER_ERROR);
     }
 
-    println!("解压完成。");
+    println!("Extraction complete.");
     Ok(())
 }
 
-/// 递归复制目录内容（覆盖已有文件）
+/// Recursively copy directory contents (overwriting existing files)
 fn overwrite_dir(src: &PathBuf, dst: &PathBuf) -> Result<(), i32> {
-    println!("覆盖文件到安装目录...");
+    println!("Overwriting files to install dir...");
 
     for entry in walkdir::WalkDir::new(src) {
-        let entry = entry.map_err(|_| {eprintln!("failed to build http client");EXIT_OTHER_ERROR})?;
+        let entry = entry.map_err(|e| {
+            eprintln!("failed to walk directory {:?}: {}", src, e);
+            EXIT_OTHER_ERROR
+        })?;
         let path = entry.path();
         let rel = path.strip_prefix(src).unwrap();
         let target = dst.join(rel);
 
         if path.is_dir() {
-            fs::create_dir_all(&target).map_err(|_| {eprintln!("failed to build http client");EXIT_OTHER_ERROR})?;
+            fs::create_dir_all(&target).map_err(|e| {
+                eprintln!("failed to create directory {:?}: {}", target, e);
+                EXIT_OTHER_ERROR
+            })?;
         } else {
-            fs::copy(path, &target).map_err(|_| {eprintln!("failed to build http client");EXIT_OTHER_ERROR})?;
-            println!("已复制 {}", rel.display());
+            fs::copy(path, &target).map_err(|e| {
+                eprintln!("failed to copy {:?} to {:?}: {}", path, target, e);
+                EXIT_OTHER_ERROR
+            })?;
+            println!("Copied {}", rel.display());
         }
     }
 
-    println!("覆盖完成。");
+    println!("Overwrite complete.");
     Ok(())
 }
 
-/// 启动程序
+/// Launch an executable
 fn launch_exe(exe: &str) {
-    println!("启动程序: {}", exe);
+    println!("Launching: {}", exe);
 
     let _ = Command::new(exe).spawn()
         .map_err(|e| println!("Failed to launch main exe: {}", e));
 }
 
-/// 将当前可执行文件复制到 temp 并用 self-mode 标记后运行（避免被占用）
+/// Root directory (under the system temp dir) that holds self worker copies
+const WORKERS_DIR_NAME: &str = "upscript-workers";
+
+/// Worker directories older than this are considered stale and removed
+const STALE_WORKER_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Root directory (under the system temp dir) that holds per-run work directories
+const WORK_DIR_NAME: &str = "upscript-work";
+
+/// Work directories older than this are considered stale and removed.
+/// Kept generous because a large download can run for a long time without
+/// changing the directory's modification time.
+const STALE_WORK_DIR_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Copy the current executable to temp and run it with --self-mode (avoids file locks on itself)
+///
+/// Each run gets its own UUID directory, so concurrent updates (e.g. two different
+/// applications using upscript at the same time) never interfere with each other.
+/// The directory is intentionally not removed here: the worker is running from it.
+/// Leftover directories are cleaned up by later runs via `cleanup_stale_dirs`.
 fn spawn_self_worker_with_same_args() -> Result<(), String> {
     let current_path = env::current_exe().map_err(|e| format!("current_exe failed: {}", e))?;
-    let tmpdir = tempdir().map_err(|e| format!("tempdir failed: {}", e))?;
-    // 目标路径为tmp路径+原始文件名
-    let tmp_path = tmpdir.path().join(
-        current_path
-            .file_name()
-            .ok_or("invalid current exe filename")?,
-    );
+    let file_name = current_path
+        .file_name()
+        .ok_or("invalid current exe filename")?;
 
-    // 如果当前已经在tmp路径下，则返回
-    if current_path == tmp_path {
-        return Ok(());
-    }
+    let workers_root = env::temp_dir().join(WORKERS_DIR_NAME);
 
-    // 尝试杀死tmp目录下同名进程
-    kill_processes_in_path(tmp_path.to_str().ok_or("invalid current exe path")?).map_err(|e| format!("kill processes failed: {}", e))?;
-    
-    // 复制自身
-    fs::copy(&current_path, &tmp_path).map_err(|e| format!("copy self failed: {}", e))?;
+    // Best-effort removal of worker copies left behind by previous runs
+    cleanup_stale_dirs(&workers_root, STALE_WORKER_AGE);
 
-    // 传递相同的命令行参数（跳过 program name）
+    // Target path = <temp>/upscript-workers/<uuid>/<original file name>
+    let worker_dir = workers_root.join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&worker_dir)
+        .map_err(|e| format!("failed to create worker dir {:?}: {}", worker_dir, e))?;
+    let worker_path = worker_dir.join(file_name);
+
+    // Copy ourselves
+    fs::copy(&current_path, &worker_path).map_err(|e| format!("copy self failed: {}", e))?;
+
+    // Forward the same command line arguments (skip the program name)
     let args: Vec<String> = env::args().skip(1).collect();
 
-    // 在新进程加上环境变量 UPDATER_SELF=1，以示 worker
-    let mut cmd = Command::new(&tmp_path);
+    // Append --self-mode so the new process knows it is the worker
+    let mut cmd = Command::new(&worker_path);
     cmd.args(&args);
     cmd.arg("--self-mode");
 
-    // 非阻塞启动新进程
+    // Start the worker without waiting for it
     cmd.spawn().map_err(|e| format!("spawn worker failed: {}", e))?;
     Ok(())
 }
 
-/// 检查进程是否在指定目录下
+/// Remove subdirectories of `root` left by previous runs that are older than `max_age`.
+///
+/// Errors are ignored on purpose: a directory still in use (e.g. a running worker) cannot be
+/// deleted on Windows, and recent directories are skipped so an in-flight update is never touched.
+fn cleanup_stale_dirs(root: &Path, max_age: Duration) {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => return, // root does not exist yet
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+
+        let is_stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+
+        if is_stale {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Check whether a process executable is located under the given directory
 fn is_process_in_directory(process_path: &Path, target_dir: &Path) -> bool {
-    // 获取进程可执行文件的规范路径
+    // Resolve the canonical path of the process executable
     if let Ok(canonical_exe) = fs::canonicalize(process_path) {
-        // 检查是否以目标目录开头
+        // Check whether it starts with the target directory
         canonical_exe.starts_with(target_dir)
     } else {
-        // 如果无法获取规范路径，使用字符串比较
+        // Canonicalization failed: fall back to a plain path comparison
         process_path.starts_with(target_dir)
     }
 }
 
-/// 获取进程的可执行文件路径
+/// Get the executable path of a process
 fn get_process_exe_path(process: &sysinfo::Process) -> Option<PathBuf> {
-    // 尝试不同方法获取可执行文件路径
+    // Try the executable path first
     process.exe().map(PathBuf::from).or_else(|| {
-        // 如果无法直接获取，尝试从命令行解析
+        // Fall back to the first command line argument
         process.cmd().get(0).map(|s| PathBuf::from(s))
     })
 }
 
-/// 杀死目标目录下所有pe文件进程
+/// Kill all processes whose executable lives under the target directory
 fn kill_all_process_in_dir(target_dir: &str) -> Result<(), String> {
     let target_dir_ = Path::new(target_dir);
     
-    // 检查路径是否存在
+    // Make sure the path exists
     if !target_dir_.exists() {
-        return Err(format!("路径不存在: {}", target_dir));
+        return Err(format!("Path does not exist: {}", target_dir));
     }
     
     if !target_dir_.is_dir() {
-        return Err(format!("目标路径不是目录: {}", target_dir));
+        return Err(format!("Target path is not a directory: {}", target_dir));
     }
 
-    // 获取目标目录的规范路径
+    // Resolve the canonical path of the target directory
     let canonical_path = fs::canonicalize(target_dir)
-        .map_err(|e| format!("获取规范路径失败: {}", e))?;
+        .map_err(|e| format!("Failed to get canonical path: {}", e))?;
     
-    // 初始化系统信息
+    // Initialize system info
     let mut sys = System::new_all();
     sys.refresh_processes(ProcessesToUpdate::All, true);
     
     let mut killed_count = 0;
     
-    // 遍历所有进程
+    // Iterate over all processes
     for (pid, process) in sys.processes() {
-        // 获取进程的可执行文件路径
+        // Get the process executable path
         if let Some(exe_path) = get_process_exe_path(process) {
-            // 检查进程是否在目标目录下
+            // Check whether the process lives under the target directory
             if is_process_in_directory(&exe_path, &canonical_path) {
                 println!(
-                    "安装目录下进程正在运行，尝试关闭: PID={}, 名称={:?}, 路径={}",
+                    "Process in install dir is running, attempting to kill: PID={}, Name={:?}, Path={}",
                     pid,
                     process.name(),
                     exe_path.display()
                 );
                 
-                // 尝试杀死进程
+                // Try to kill the process
                 if process.kill() {
                     killed_count += 1;
                 } else {
-                    // 无法杀死进程，报错并返回
-                    return Err(format!("关闭进程失败 PID={}", pid));
+                    // Could not kill the process: report and abort
+                    return Err(format!("Failed to kill process PID={}", pid));
                 }
             }
         }
     }
     
-    println!("成功杀死 {} 个进程", killed_count);
+    println!("Successfully killed {} process(es)", killed_count);
     Ok(())
 }
 
-/// 杀死目标路径进程
-fn kill_processes_in_path(target_path: &str) -> Result<(), i32> {
-    let mut sys = System::new_all();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    
-    // 遍历所有进程
-    for (pid, process) in sys.processes() {
-        // 获取进程的可执行文件路径
-        if let Some(exe_path) = get_process_exe_path(process) {
-            // 检查进程是否是目标路径
-            if exe_path == PathBuf::from(target_path) {
-                println!(
-                    "Killing process: PID={}, Name={:?}, Path={}",
-                    pid,
-                    process.name(),
-                    exe_path.display()
-                );
-                
-                // 尝试杀死进程
-                if !process.kill() {
-                    eprintln!("Warning: Unable to kill process PID={}", pid);
-                }
-            }
-        }
+/// Per-run temporary work directory at `<temp>/upscript-work/<uuid>`.
+///
+/// The directory is removed when this value is dropped, which covers normal completion,
+/// early returns on error, and panics (unwinding). Directories left behind by a process
+/// that was killed outright are removed by later runs via `cleanup_stale_dirs`.
+struct WorkDir {
+    path: PathBuf,
+}
+
+impl WorkDir {
+    fn create() -> Result<Self, i32> {
+        // e.g. C:\Users\xx\AppData\Local\Temp\upscript-work
+        let root = env::temp_dir().join(WORK_DIR_NAME);
+
+        // Best-effort removal of work directories left behind by previous runs
+        cleanup_stale_dirs(&root, STALE_WORK_DIR_AGE);
+
+        let path = root.join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&path).map_err(|e| {
+            eprintln!("failed to create work dir {:?}: {}", path, e);
+            EXIT_OTHER_ERROR
+        })?;
+
+        println!("Work dir created: {:?}", path);
+        Ok(Self { path })
     }
 
-    Ok(())
+    fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
-/// 在临时目录创建工作目录
-fn create_tmp_work_dir() -> PathBuf {
-    // e.g. C:\Users\xx\AppData\Local\Temp
-    let base = std::env::temp_dir();
-
-    // Create UUID sub-folder
-    let id = Uuid::new_v4().to_string();
-    // let id = "updater_workdir";
-    let workdir = base.join(id);
-
-    fs::create_dir_all(&workdir).expect("failed to create work dir");
-
-    println!("工作目录已创建: {:?}", workdir);
-    workdir
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        println!("Cleaning up work dir {:?}", self.path);
+        if let Err(e) = fs::remove_dir_all(&self.path) {
+            eprintln!("warning: failed to remove work dir {:?}: {}", self.path, e);
+        }
+    }
 }
