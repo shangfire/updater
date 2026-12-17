@@ -23,7 +23,6 @@
                 "1.0.0.0",
                 "--install-path",
                 "E:\\WorkSpace\\Test",
-                "--self-mode",
             ]
         },
         {
