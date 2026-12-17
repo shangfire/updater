@@ -12,6 +12,7 @@ walkdir = "2.3"
 sysinfo = "0.37.2"
 uuid = { version = "1.19.0", features = ["v4"] }
 sevenz-rust = "0.4"
+sha2 = "=0.11.3"
 
 [build-dependencies]
 winres = "0.1"
