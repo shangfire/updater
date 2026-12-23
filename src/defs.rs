@@ -58,6 +58,10 @@ pub const STALE_WORK_DIR_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 #[command(name = "upscript")]
 #[command(about = "A script-driven, language-agnostic application updater (check/update/check-update)")]
 pub struct Cli {
+    /// Do not open a console, print progress or wait for input. Errors still go to stderr.
+    #[arg(long, global = true)]
+    pub silent: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -115,6 +119,10 @@ pub struct UpdateArgs {
 
 #[derive(Args, Debug)]
 pub struct CheckUpdateArgs {
+    /// The calling application exits immediately. Reopen this executable on failure or no update.
+    #[arg(long, value_name = "EXE")]
+    pub restart_on_failure: Option<PathBuf>,
+
     /// Current version
     #[arg(long)]
     pub current_version: String,
@@ -135,6 +143,9 @@ pub struct CheckUpdateArgs {
 
 #[derive(Args, Debug)]
 pub struct ApplyArgs {
+    #[arg(long)]
+    pub restart_on_failure: Option<PathBuf>,
+
     #[arg(long)]
     pub install_path: PathBuf,
 
