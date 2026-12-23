@@ -16,6 +16,12 @@ The binary is written to `target/release/upscript(.exe)`.
 
 ## Usage
 
+On Windows, commands use the existing console or allocate one if launched without a console.
+The internal apply worker inherits the update console. Pass `--silent` to suppress console
+creation, normal output and interactive prompts. Exit codes and stderr remain available.
+For example, use `upscript check --silent --current-version 1.2.0 --version-url https://example.com/version.json`
+for background checks.
+
 ### `check`
 
 Fetches the version manifest and compares it against the current version.
@@ -53,6 +59,19 @@ upscript check-update \
   --version-url https://example.com/version.json \
   --install-path /path/to/app
 ```
+
+### Applications that exit before downloading
+
+For a GUI that closes after starting the updater, launch `check-update` with
+`--restart-on-failure <absolute-path-to-current-executable>`. Only exit the GUI if process creation
+succeeds. The updater shows transfer progress, verification, extraction and installation in that
+console. A temporary worker inherits the console and handles the file swap.
+
+If the second check finds no update, or preparation fails, the current application is reopened.
+A successful rollback also reopens the application. If rollback is incomplete, the updater leaves
+the installation stopped. A restored application receives `UPSCRIPT_RESTORED=1` so it can skip
+one automatic check. On errors the interactive console waits for Enter. A forced termination of
+the updater cannot perform this recovery.
 
 ## Version manifest
 

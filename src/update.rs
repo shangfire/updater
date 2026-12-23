@@ -3,12 +3,12 @@
 
 use crate::defs::*;
 use reqwest::blocking::Client;
-use sevenz_rust::decompress_file;
+use sevenz_rust::{decompress_file_with_extract_fn, default_entry_extract_fn};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -16,16 +16,29 @@ use std::time::{Duration, Instant};
 use sysinfo::{ProcessesToUpdate, System};
 use uuid::Uuid;
 
+static SILENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn silent() -> bool {
+    SILENT.get().copied().unwrap_or(false)
+}
+
+macro_rules! status {
+    ($($arg:tt)*) => {
+        if !silent() { println!($($arg)*); }
+    };
+}
+
 /// Run the requested sub command and return the process exit code
 pub fn run(cli: Cli) -> i32 {
+    let _ = SILENT.set(cli.silent);
     match cli.command {
         Commands::Check(args) => match do_check(&args.current_version, &args.version_url) {
             Ok((true, _)) => {
-                println!("Need update");
+                status!("Need update");
                 EXIT_OK_NEED_UPDATE
             }
             Ok((false, _)) => {
-                println!("Already up-to-date");
+                status!("Already up-to-date");
                 EXIT_OK_NO_UPDATE
             }
             Err(code) => {
@@ -39,35 +52,59 @@ pub fn run(cli: Cli) -> i32 {
             &args.package_urls,
             args.sha256.as_deref(),
             args.copy_self,
+            None,
         ),
-        Commands::CheckUpdate(args) => match do_check(&args.current_version, &args.version_url) {
-            Ok((true, info)) => {
-                println!("Need update: {} -> {}", args.current_version, info.version);
-                run_update(
-                    &args.install_path,
-                    &info.main_pe_path,
-                    &info.package_urls,
-                    info.sha256.as_deref(),
-                    args.copy_self,
-                )
+        Commands::CheckUpdate(args) => {
+            status!("Checking for updates (current version {})...", args.current_version);
+            let code = match do_check(&args.current_version, &args.version_url) {
+                Ok((true, info)) => {
+                    status!("Updating {} -> {}", args.current_version, info.version);
+                    run_update(
+                        &args.install_path,
+                        &info.main_pe_path,
+                        &info.package_urls,
+                        info.sha256.as_deref(),
+                        args.copy_self,
+                        args.restart_on_failure.as_deref(),
+                    )
+                }
+                Ok((false, _)) => {
+                    status!("Already up-to-date");
+                    EXIT_OK_NO_UPDATE
+                }
+                Err(code) => code,
+            };
+            if code != EXIT_OK && code != EXIT_HANDOFF {
+                restore_caller(args.restart_on_failure.as_deref(), code);
             }
-            Ok((false, _)) => {
-                println!("Already up-to-date");
-                EXIT_OK_NO_UPDATE
-            }
-            Err(code) => {
-                eprintln!("check failed (exit code {})", code);
-                code
-            }
-        },
+            code
+        }
         Commands::Apply(args) => {
             // Takes over the work directory prepared by the original process
             let work_dir = WorkDir::adopt(args.work_dir);
-            match apply_update(&args.install_path, &args.main_pe_path, work_dir) {
+            let mut restart = args.restart_on_failure.as_deref();
+            match apply_update(&args.install_path, &args.main_pe_path, work_dir, &mut restart) {
                 Ok(()) => EXIT_OK,
-                Err(code) => code,
+                Err(code) => {
+                    if args.restart_on_failure.is_some() {
+                        restore_caller(restart, code);
+                    }
+                    code
+                }
             }
         }
+    }
+}
+
+// Only callers that explicitly handed over their lifecycle are restarted.
+fn restore_caller(exe: Option<&Path>, code: i32) {
+    if let Some(path) = exe {
+        status!("Reopening the application...");
+        let _ = launch_exe(path, true);
+    }
+    if !silent() && code != EXIT_OK_NO_UPDATE && io::stdin().is_terminal() {
+        eprintln!("Update failed (exit code {code}). Press Enter to close.");
+        let _ = io::stdin().read_line(&mut String::new());
     }
 }
 
@@ -159,8 +196,9 @@ fn run_update(
     package_urls: &[String],
     sha256: Option<&str>,
     copy_self: bool,
+    restart: Option<&Path>,
 ) -> i32 {
-    match prepare_and_apply(install_path, main_pe_path, package_urls, sha256, copy_self) {
+    match prepare_and_apply(install_path, main_pe_path, package_urls, sha256, copy_self, restart) {
         Ok(code) => code,
         Err(code) => code,
     }
@@ -182,8 +220,9 @@ fn prepare_and_apply(
     package_urls: &[String],
     sha256: Option<&str>,
     copy_self: bool,
+    restart: Option<&Path>,
 ) -> Result<i32, i32> {
-    println!("Starting update. install_path={}, package_urls={:?}", install_path, package_urls);
+    status!("Starting update. install_path={}, package_urls={:?}", install_path, package_urls);
 
     if package_urls.is_empty() {
         eprintln!("no package urls provided");
@@ -220,13 +259,13 @@ fn prepare_and_apply(
     let _ = fs::remove_file(&archive_path); // free disk space early
 
     // Phase B: apply, possibly from a temporary copy of ourselves
-    if copy_self || current_exe_inside(&install_dir) {
-        println!("Applying the update from a temporary copy of upscript");
+    if restart.is_some() || copy_self || current_exe_inside(&install_dir) {
+        status!("Applying the update from a temporary copy of upscript");
         // The worker takes over the work directory and removes it when it is done
         let work_path = work_dir.keep();
-        match spawn_apply_worker(&install_dir, main_pe_path, &work_path) {
+        match spawn_apply_worker(&install_dir, main_pe_path, &work_path, restart) {
             Ok(()) => {
-                println!("Update prepared, handing over to the temporary copy");
+                status!("Update prepared, handing over to the temporary copy");
                 Ok(EXIT_HANDOFF)
             }
             Err(e) => {
@@ -236,7 +275,7 @@ fn prepare_and_apply(
             }
         }
     } else {
-        apply_update(&install_dir, main_pe_path, work_dir)?;
+        apply_update(&install_dir, main_pe_path, work_dir, &mut None)?;
         Ok(EXIT_OK)
     }
 }
@@ -263,7 +302,8 @@ fn download_packages(
     expected_sha256: Option<&str>,
 ) -> Result<(), i32> {
     let client = Client::builder()
-        .timeout(Duration::from_secs(60)) // total timeout
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30 * 60)) // total per volume, including slow links
         .build()
         .map_err(|e| {
             eprintln!("failed to build http client: {}", e);
@@ -277,7 +317,7 @@ fn download_packages(
     let mut hasher = Sha256::new();
 
     for (index, url) in urls.iter().enumerate() {
-        println!("Downloading [{}/{}]: {}", index + 1, urls.len(), url);
+        status!("Downloading [{}/{}]: {}", index + 1, urls.len(), url);
         download_append(&client, url, &mut archive, &mut hasher)?;
     }
 
@@ -286,9 +326,10 @@ fn download_packages(
         EXIT_FILE_ERROR
     })?;
 
+    status!("Verifying SHA-256...");
     let actual = to_hex(&hasher.finalize());
     match expected_sha256 {
-        Some(expected) if expected == actual => println!("Checksum OK (sha256 {})", actual),
+        Some(expected) if expected == actual => status!("Checksum OK (sha256 {})", actual),
         Some(expected) => {
             eprintln!("checksum mismatch: expected sha256 {}, got {}", expected, actual);
             return Err(EXIT_CHECKSUM_ERROR);
@@ -322,7 +363,9 @@ fn download_append(
     let total = resp.content_length();
     let mut downloaded: u64 = 0;
     let mut buffer = vec![0u8; DOWNLOAD_BUFFER_SIZE];
-    let mut next_report = 10;
+    let started = Instant::now();
+    let mut last_report = started;
+    let interactive = !silent() && io::stdout().is_terminal();
     let read_timeout = Duration::from_secs(100); // a single read must not exceed 100s
 
     loop {
@@ -352,15 +395,28 @@ fn download_append(
         hasher.update(&buffer[..n]);
         downloaded += n as u64;
 
-        // progress printing every 10%
-        if let Some(total) = total.filter(|t| *t > 0) {
-            let percent = (downloaded * 100 / total) as i32;
-            if percent >= next_report {
-                println!("Download progress: {}%", percent);
-                next_report += 10;
+        if last_report.elapsed() >= Duration::from_millis(500) || total == Some(downloaded) {
+            last_report = Instant::now();
+            let mib = downloaded as f64 / 1048576.0;
+            let speed = mib / started.elapsed().as_secs_f64().max(0.001);
+            let status = match total.filter(|&size| size > 0) {
+                Some(size) => {
+                    let full = size as f64 / 1048576.0;
+                    let percent = 100.0 * mib / full;
+                    let eta = ((full - mib) / speed).ceil() as u64;
+                    format!("{percent:5.1}%  {mib:.2}/{full:.2} MiB  {speed:.2} MiB/s  ETA {}:{:02}", eta / 60, eta % 60)
+                }
+                None => format!("{mib:.2} MiB  {speed:.2} MiB/s"),
+            };
+            if interactive {
+                print!("\r{status:<74}");
+                let _ = io::stdout().flush();
+            } else {
+                status!("{status}");
             }
         }
     }
+    if interactive { status!(); }
 
     // A connection that closes early looks like a normal end of stream, so compare sizes
     if let Some(total) = total {
@@ -373,13 +429,13 @@ fn download_append(
         }
     }
 
-    println!("Download complete: {} ({} bytes)", url, downloaded);
+    status!("Download complete: {} ({} bytes)", url, downloaded);
     Ok(())
 }
 
 /// Extract an archive (7z) into the target directory
 fn extract_archive(archive_path: &Path, out_dir: &Path) -> Result<(), i32> {
-    println!("Extracting: {:?}", archive_path);
+    status!("Extracting: {:?}", archive_path);
 
     // Make sure the output directory exists
     if let Err(e) = fs::create_dir_all(out_dir) {
@@ -388,12 +444,20 @@ fn extract_archive(archive_path: &Path, out_dir: &Path) -> Result<(), i32> {
     }
 
     // Extract with sevenz_rust
-    if let Err(e) = decompress_file(archive_path, out_dir) {
+    let mut count = 0;
+    let result = decompress_file_with_extract_fn(archive_path, out_dir, |entry, reader, path| {
+        if !entry.is_directory() {
+            count += 1;
+            status!("Extracting [{count}] {}", entry.name());
+        }
+        default_entry_extract_fn(entry, reader, path)
+    });
+    if let Err(e) = result {
         eprintln!("Extract failed: {}", e);
         return Err(EXIT_FILE_ERROR);
     }
 
-    println!("Extraction complete.");
+    status!("Extraction complete.");
     Ok(())
 }
 
@@ -406,7 +470,12 @@ fn extract_archive(archive_path: &Path, out_dir: &Path) -> Result<(), i32> {
 ///
 /// Renames never copy data, so the window in which the install directory is inconsistent is short.
 /// A rename also fails if another process still holds the file, which makes it the lock check.
-fn apply_update(install_dir: &Path, main_pe_path: &str, work_dir: WorkDir) -> Result<(), i32> {
+fn apply_update(
+    install_dir: &Path,
+    main_pe_path: &str,
+    work_dir: WorkDir,
+    restart: &mut Option<&Path>,
+) -> Result<(), i32> {
     let staging_dir = work_dir.path().join(STAGING_DIR_NAME);
     if !staging_dir.is_dir() {
         eprintln!("staging directory {:?} does not exist", staging_dir);
@@ -416,13 +485,13 @@ fn apply_update(install_dir: &Path, main_pe_path: &str, work_dir: WorkDir) -> Re
 
     // Step 1: nothing in the install directory changes except for the extra `.upscript-new` files
     let mut plan = UpdatePlan::default();
-    println!("Preparing new files...");
+    status!("Preparing new files...");
     if let Err(e) = plan.place_new_files(&staging_dir, install_dir) {
         eprintln!("failed to prepare update: {}", e);
         plan.discard();
         return Err(EXIT_FILE_ERROR);
     }
-    println!("Prepared {} file(s)", plan.swaps.len());
+    status!("Prepared {} file(s)", plan.swaps.len());
 
     // Step 2: stop the application only now, right before the swap
     let killed = match kill_all_process_in_dir(install_dir) {
@@ -435,32 +504,33 @@ fn apply_update(install_dir: &Path, main_pe_path: &str, work_dir: WorkDir) -> Re
     };
 
     // Step 3 + 4
-    println!("Swapping files...");
+    status!("Swapping files...");
     if let Err(e) = plan.commit() {
         eprintln!("update failed: {}", e);
         eprintln!("Rolling back...");
         let rolled_back = plan.rollback();
         plan.discard();
         if rolled_back {
-            println!("Rollback complete, previous version restored");
-            if killed > 0 {
+            status!("Rollback complete, previous version restored");
+            if killed > 0 && restart.is_none() {
                 // The application was running before the update: bring it back
-                launch_exe(&main_exe);
+                let _ = launch_exe(&main_exe, true);
             }
         } else {
+            *restart = None; // Never run a partially restored application.
             eprintln!("warning: rollback incomplete, the install directory may be inconsistent");
         }
         return Err(EXIT_UPDATE_FAILED);
     }
     plan.finish();
 
-    println!("Update complete");
+    status!("Update complete");
 
     // Clean up the work directory now, before launching the main executable
     drop(work_dir);
 
-    launch_exe(&main_exe);
-    Ok(())
+    *restart = None; // The old version has been replaced.
+    launch_exe(&main_exe, false)
 }
 
 /// One file to be replaced: `new` is swapped into `target`, the previous `target` is parked in `old`
@@ -545,7 +615,9 @@ impl UpdatePlan {
 
     /// Swap all files. Stops at the first failure and leaves the state for `rollback`
     fn commit(&mut self) -> Result<(), String> {
-        for swap in self.swaps.iter_mut() {
+        let total = self.swaps.len();
+        for (index, swap) in self.swaps.iter_mut().enumerate() {
+            status!("Installing [{}/{}] {}", index + 1, total, swap.target.display());
             if fs::symlink_metadata(&swap.target).is_ok() {
                 rename_with_retry(&swap.target, &swap.old)
                     .map_err(|e| format!("failed to move away {:?}: {}", swap.target, e))?;
@@ -647,16 +719,33 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Launch an executable (with its own directory as working directory, like a normal start)
-fn launch_exe(exe: &Path) {
-    println!("Launching: {}", exe.display());
+fn launch_exe(exe: &Path, restored: bool) -> Result<(), i32> {
+    status!("Launching: {}", exe.display());
 
     let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+
+        // The application must outlive the updater without keeping its console open.
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        cmd.creation_flags(DETACHED_PROCESS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    }
     if let Some(dir) = exe.parent() {
         cmd.current_dir(dir);
     }
-    if let Err(e) = cmd.spawn() {
-        eprintln!("Failed to launch main exe: {}", e);
+    if restored {
+        cmd.env("UPSCRIPT_RESTORED", "1");
     }
+    cmd.spawn().map_err(|e| {
+        eprintln!("Failed to launch main exe: {}", e);
+        EXIT_UPDATE_FAILED
+    })?;
+    Ok(())
 }
 
 /// Whether the running upscript executable lives inside the install directory.
@@ -678,7 +767,12 @@ fn current_exe_inside(install_dir: &Path) -> bool {
 /// applications using upscript at the same time) never interfere with each other.
 /// The directory is intentionally not removed here: the worker is running from it.
 /// Leftover directories are cleaned up by later runs via `cleanup_stale_dirs`.
-fn spawn_apply_worker(install_dir: &Path, main_pe_path: &str, work_dir: &Path) -> Result<(), String> {
+fn spawn_apply_worker(
+    install_dir: &Path,
+    main_pe_path: &str,
+    work_dir: &Path,
+    restart: Option<&Path>,
+) -> Result<(), String> {
     let current_path = env::current_exe().map_err(|e| format!("current_exe failed: {}", e))?;
     let file_name = current_path
         .file_name()
@@ -699,8 +793,16 @@ fn spawn_apply_worker(install_dir: &Path, main_pe_path: &str, work_dir: &Path) -
     fs::copy(&current_path, &worker_path).map_err(|e| format!("copy self failed: {}", e))?;
 
     // Start the worker without waiting for it
-    Command::new(&worker_path)
-        .arg("apply")
+    // Inherit the current console so the complete update stays in one window.
+    let mut worker = Command::new(&worker_path);
+    worker.arg("apply");
+    if silent() {
+        worker.arg("--silent");
+    }
+    if let Some(exe) = restart {
+        worker.arg("--restart-on-failure").arg(exe);
+    }
+    worker
         .arg("--install-path")
         .arg(install_dir)
         .arg("--main-pe-path")
@@ -812,7 +914,7 @@ fn kill_all_process_in_dir(target_dir: &Path) -> Result<usize, String> {
                 remaining += 1;
 
                 if killed_pids.insert(pid.as_u32()) {
-                    println!(
+                    status!(
                         "Process in install dir is running, attempting to kill: PID={}, Name={:?}, Path={}",
                         pid,
                         process.name(),
@@ -840,7 +942,7 @@ fn kill_all_process_in_dir(target_dir: &Path) -> Result<usize, String> {
         thread::sleep(Duration::from_millis(200));
     }
 
-    println!("Successfully killed {} process(es)", killed_pids.len());
+    status!("Successfully killed {} process(es)", killed_pids.len());
     Ok(killed_pids.len())
 }
 
@@ -867,7 +969,7 @@ impl WorkDir {
             EXIT_FILE_ERROR
         })?;
 
-        println!("Work dir created: {:?}", path);
+        status!("Work dir created: {:?}", path);
         Ok(Self { path })
     }
 
@@ -889,7 +991,7 @@ impl WorkDir {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        println!("Cleaning up work dir {:?}", self.path);
+        status!("Cleaning up work dir {:?}", self.path);
         if let Err(e) = fs::remove_dir_all(&self.path) {
             eprintln!("warning: failed to remove work dir {:?}: {}", self.path, e);
         }

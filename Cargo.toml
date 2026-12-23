@@ -14,5 +14,8 @@ uuid = { version = "1.19.0", features = ["v4"] }
 sevenz-rust = "0.4"
 sha2 = "=0.11.3"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+
 [build-dependencies]
 winres = "0.1"
